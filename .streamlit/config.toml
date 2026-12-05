@@ -1,0 +1,30 @@
+[theme]
+# Dark theme: deep blue-gray, soft off-white text, violet accent
+base = "dark"
+primaryColor = "#8B7CF6"
+backgroundColor = "#0D1117"
+secondaryBackgroundColor = "#161B22"
+textColor = "#E6EDF3"
+borderColor = "#2A313C"
+linkColor = "#A99BFF"
+codeTextColor = "#C9BEFF"
+codeBackgroundColor = "#1C2230"
+showSidebarBorder = true
+baseRadius = "0.6rem"
+
+# Body text: clean, very readable UI font
+font = "Inter:https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap, sans-serif"
+# Headings: friendly geometric sans with a bit more personality
+headingFont = "Plus Jakarta Sans:https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600;700;800&display=swap, sans-serif"
+headingFontWeights = [800, 700, 700, 600, 600, 600]
+# Code + file paths
+codeFont = "JetBrains Mono:https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap, monospace"
+codeFontSize = "0.85rem"
+
+baseFontSize = 15
+metricValueFontSize = "1.6rem"
+metricValueFontWeight = 600
+
+[theme.sidebar]
+backgroundColor = "#0A0D12"
+secondaryBackgroundColor = "#161B22"
