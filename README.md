@@ -1,15 +1,42 @@
 # 🔎 Codebase Agent
 
-**Ask questions about any public GitHub repository in plain English and get answers that cite the exact files they came from.**
+**An AI agent that helps you understand any open-source codebase quickly, so you can contribute better and faster. It explains how the code works, connects issues to the code behind them, and shows which files to change, citing every file it used.**
 
-An AI agent explores the repo the way a developer would. It scans the file tree, searches inside files, reads only the parts it needs and checks open issues. It answers questions like *"Where does authentication live?"* or *"I want to fix issue #42: what files do I change?"*
+Point it at any public GitHub repo and ask things like *"How does request routing work here?"*, *"I want to fix issue #42: what do I need to change?"* or *"Where would a new CLI option be validated?"* It explores the repo the way an experienced maintainer would. It scans the file tree, reads issues, searches inside files, and reads only the code that matters.
 
-![Screenshot](docs/screenshot.png)
+![Screenshot: the agent picks issue #3914 in pallets/click and explains the bug and the files to change](docs/screenshot.png)
+
+---
+
+## Why I built this
+
+I wanted to contribute to open source more, and I noticed the slowest part was never writing the fix. It was **understanding the code well enough to write it**:
+
+- **Finding where things live** in a large codebase I didn't write.
+- **Tracing how a feature actually works** across files, classes and helpers.
+- **Connecting an issue to the code behind it**, and knowing which files to touch before spending hours reading irrelevant code.
+- **Learning the project's conventions** so my PR fits in, instead of getting sent back for changes.
+
+That ramp-up happens on every project and almost every issue, not only the first one. So I built the tool I wished I had: an agent that does that exploration with me and **shows its sources**, so I can verify everything instead of trusting a black box.
+
+## How it speeds up contributing
+
+| Stage | Ask the agent | What it does |
+|---|---|---|
+| Understand the codebase | *"Give me a tour"* · *"How does request routing work?"* | Maps the architecture and traces a feature across files |
+| Understand an issue | *"Explain issue #3914 and where the bug is"* | Opens the issue, searches the code, and reads the relevant functions |
+| Understand specific code | *"What does `Option.get_error_hint` do, and who calls it?"* | Finds the definition and related code in files of any size |
+| Follow conventions | *"What's the testing convention? Where would my test go?"* | Finds the test layout and existing patterns to follow |
+| Plan the change | *"What exactly do I need to change?"* | Gives an ordered list of files and the change needed in each, with sources |
+| Choose what to work on | *"Which open issues are small and well-defined?"* | Reads open issues and checks the code each one touches |
+
+Then you open the cited files, verify, and write the change yourself. The agent speeds up understanding. It doesn't write your PR.
 
 ---
 
 ## Features
 
+- **Issue-aware**: reads any open issue (or filters by label like `bug`), and connects it to the code it affects.
 - **Agentic exploration**: the model decides which tools to call and in what order, in a loop, until it can answer with confidence.
 - **Cited sources**: every answer lists the files it relied on, each linked to GitHub.
 - **Transparent reasoning**: a "How it found this" panel shows every step, e.g. *Searched `core.py` for `def get_error_hint` → Read lines 3404–3420*.
@@ -75,7 +102,12 @@ github_tools.py   GitHub API wrappers: tree, file search, ranged reads, issues
 
 ## Try asking
 
+**Understanding the codebase**
 - "Give me a quick tour of this codebase"
-- "What's the testing convention here?"
-- "Find me a good first issue and tell me what files I'd touch"
+- "Where does authentication live, and how does a request reach it?"
 - "What does `Option.get_error_hint` do?" (on `pallets/click`)
+
+**Working on an issue**
+- "I want to fix issue #42: what files do I need to change?"
+- "What's the testing convention here? Where would my test go?"
+- "Which open issues are small and well-defined?"
