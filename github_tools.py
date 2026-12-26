@@ -10,7 +10,8 @@ from __future__ import annotations
 import os
 import re
 import time
-from functools import lru_cache
+from collections import Counter
+from functools import lru_cache, wraps
 from pathlib import PurePosixPath
 
 import requests
@@ -19,6 +20,9 @@ API = "https://api.github.com"
 RAW = "https://raw.githubusercontent.com"
 TIMEOUT = 20
 MAX_FILE_CHARS = 100_000  # files bigger than this are cut, and the agent is told so
+MAX_TREE_PATHS = 2_000    # repos with more files than this get a folder summary instead of a full listing
+MAX_TREE_FOLDERS = 300
+CACHE_SECONDS = 15 * 60   # caches are shared by every visitor, so they must expire
 
 SKIP_DIRS = {
     ".git", "node_modules", "vendor", "vendors", "third_party", "bower_components",
@@ -53,12 +57,31 @@ class GitHubRateLimitError(GitHubError):
     """The unauthenticated (or token) rate limit is exhausted."""
 
 
+def _ttl_cache(maxsize: int):
+    """lru_cache whose entries are dropped after at most CACHE_SECONDS."""
+    def decorate(fn):
+        @lru_cache(maxsize=maxsize)
+        def cached(_window, *args):
+            return fn(*args)
+
+        @wraps(fn)
+        def wrapper(*args):
+            return cached(int(time.monotonic() // CACHE_SECONDS), *args)
+
+        return wrapper
+    return decorate
+
+
 def _headers() -> dict[str, str]:
     h = {"Accept": "application/vnd.github+json", "User-Agent": "github-codebase-agent"}
     token = os.getenv("GITHUB_TOKEN")
     if token:
         h["Authorization"] = f"Bearer {token}"
     return h
+
+
+def _not_found(url: str) -> str:
+    return f"Not found on GitHub: {url}. Check the owner/repo name and that it's public."
 
 
 def _get(url: str, params: dict | None = None) -> requests.Response:
@@ -80,7 +103,7 @@ def _get(url: str, params: dict | None = None) -> requests.Response:
         )
         raise GitHubRateLimitError(f"GitHub API rate limit exceeded.{wait}{tip}")
     if resp.status_code == 404:
-        raise GitHubError(f"Not found on GitHub: {url}. Check the owner/repo name and that it's public.")
+        raise GitHubError(_not_found(url))
     if resp.status_code >= 400:
         raise GitHubError(f"GitHub returned {resp.status_code} for {url}: {resp.text[:200]}")
     return resp
@@ -113,9 +136,14 @@ def _should_skip(path: str) -> bool:
     return p.suffix.lower() in BINARY_EXTS
 
 
-@lru_cache(maxsize=64)
+@_ttl_cache(maxsize=64)
 def get_repo_info(owner: str, repo: str) -> dict:
-    data = _get(f"{API}/repos/{owner}/{repo}").json()
+    url = f"{API}/repos/{owner}/{repo}"
+    data = _get(url).json()
+    # GITHUB_TOKEN may be able to see private repos; visitors must not. Same message as a
+    # real 404, so we don't reveal that the repo exists.
+    if data.get("private"):
+        raise GitHubError(_not_found(url))
     return {
         "full_name": data["full_name"],
         "description": data.get("description") or "",
@@ -126,7 +154,7 @@ def get_repo_info(owner: str, repo: str) -> dict:
     }
 
 
-@lru_cache(maxsize=64)
+@_ttl_cache(maxsize=64)
 def _tree_paths(owner: str, repo: str) -> tuple[tuple[str, ...], bool]:
     branch = get_repo_info(owner, repo)["default_branch"]
     data = _get(f"{API}/repos/{owner}/{repo}/git/trees/{branch}", params={"recursive": "1"}).json()
@@ -141,8 +169,25 @@ def _tree_paths(owner: str, repo: str) -> tuple[tuple[str, ...], bool]:
 # Agent tools
 # ---------------------------------------------------------------------------
 
+def _folder_summary(paths: tuple[str, ...]) -> str:
+    """Root files plus file counts for folders up to two levels deep."""
+    root_files = [p for p in paths if "/" not in p]
+    counts: Counter[str] = Counter()
+    for p in paths:
+        folders = p.split("/")[:-1]
+        for depth in range(1, min(len(folders), 2) + 1):
+            counts["/".join(folders[:depth]) + "/"] += 1
+    # Keep the biggest folders if there are too many, but list them in path order.
+    shown = sorted(name for name, _ in counts.most_common(MAX_TREE_FOLDERS))
+    lines = root_files[:MAX_TREE_FOLDERS] + [f"{name} ({counts[name]} files)" for name in shown]
+    hidden = len(counts) - len(shown) + max(0, len(root_files) - MAX_TREE_FOLDERS)
+    if hidden:
+        lines.append(f"... and {hidden} more entries not shown")
+    return "\n".join(lines)
+
+
 def get_repo_tree(owner: str, repo: str) -> str:
-    """Full file tree (one path per line), with vendored/binary files removed."""
+    """File tree (one path per line) with vendored/binary files removed, or a folder summary for big repos."""
     paths, truncated = _tree_paths(owner, repo)
     info = get_repo_info(owner, repo)
     header = (
@@ -151,13 +196,19 @@ def get_repo_tree(owner: str, repo: str) -> str:
         f"{len(paths)} files (binary files, node_modules, .git, vendor and build dirs excluded)"
     )
     if truncated:
-        header += "\nNOTE: GitHub truncated this tree because the repo is very large; use search_files to find more."
+        header += "\nNOTE: GitHub truncated this tree because the repo is very large, so some files are missing here and from search_files."
+    if len(paths) > MAX_TREE_PATHS:
+        header += (
+            "\nToo many files to list, so this shows root files and folder sizes only. "
+            "Use search_files with a folder or file name to get exact paths."
+        )
+        return header + "\n\n" + _folder_summary(paths)
     return header + "\n\n" + "\n".join(paths)
 
 
-@lru_cache(maxsize=128)
+@_ttl_cache(maxsize=128)
 def _file_text(owner: str, repo: str, path: str) -> str | None:
-    """Downloads a file once per session. Returns None for binary files."""
+    """Downloads a file, cached for a few minutes. Returns None for binary files."""
     branch = get_repo_info(owner, repo)["default_branch"]
     resp = _get(f"{RAW}/{owner}/{repo}/{branch}/{path}")
     if b"\x00" in resp.content[:8000]:
@@ -272,6 +323,7 @@ def search_files(owner: str, repo: str, keyword: str) -> str:
 
 def get_open_issues(owner: str, repo: str, number: int | None = None, label: str | None = None) -> str:
     """Lists open issues (title, number, labels, short body). With `number`, returns that one issue in full."""
+    get_repo_info(owner, repo)  # rejects private repos
     if number is not None:
         it = _get(f"{API}/repos/{owner}/{repo}/issues/{int(number)}").json()
         if "pull_request" in it:

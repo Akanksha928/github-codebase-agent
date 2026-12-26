@@ -71,7 +71,8 @@ def reset_conversation() -> None:
     st.session_state.usage_total = new_usage()
 
 
-def load_repo(url: str) -> None:
+def load_repo(url: str) -> bool:
+    """Loads a repo into the session. On failure, shows the error and returns False."""
     try:
         owner, repo = gh.parse_repo_url(url)
         with st.spinner(f"Loading {owner}/{repo}…"):
@@ -80,12 +81,14 @@ def load_repo(url: str) -> None:
             reset_conversation()
         st.session_state.repo = (owner, repo)
         st.session_state.repo_info = info
+        return True
     except ValueError as e:
         st.error(str(e))
     except gh.GitHubRateLimitError as e:
         st.error(f"⏳ {e}")
     except gh.GitHubError as e:
         st.error(str(e))
+    return False
 
 
 def total_in(u: dict[str, int]) -> int:
@@ -228,8 +231,8 @@ if not st.session_state.repo:
             st.markdown(f"**{name}**")
             st.caption(blurb)
             if st.button("Open", key=f"pop_{name}", use_container_width=True):
-                load_repo(name)
-                st.rerun()
+                if load_repo(name):
+                    st.rerun()
     st.stop()
 
 # ---------------------------------------------------------------------------

@@ -33,7 +33,7 @@ How to answer (Markdown):
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_repo_tree",
-        "description": "Return the full list of file paths in the repository's default branch, with binary files, node_modules, .git, vendor and build directories removed. Also returns the default branch and primary language. Call this first to orient yourself.",
+        "description": "Return the list of file paths in the repository's default branch, with binary files, node_modules, .git, vendor and build directories removed. Very large repos return root files and folder sizes instead; use search_files for exact paths. Also returns the default branch and primary language. Call this first to orient yourself.",
         "input_schema": {
             "type": "object",
             "properties": {
@@ -176,9 +176,10 @@ def ask(
     """Run the agent loop for one question.
 
     `messages` is the session's full API history. It is appended to in place
-    (never edited), so earlier turns - including tool results and thinking
+    (earlier turns are never edited), so those turns - including tool results and thinking
     blocks - stay valid and cacheable for follow-up questions.
     """
+    turn_start = len(messages)
     messages.append({"role": "user", "content": f"Repository: {owner}/{repo}\n\nQuestion: {question}"})
 
     files_read: list[str] = []
@@ -202,6 +203,7 @@ def ask(
         _add_usage(usage, response.usage)
 
         if response.stop_reason == "refusal":
+            del messages[turn_start:]  # drop the declined turn so follow-up questions still work
             return AgentResult("The model declined to answer this request.", files_read, calls, "refusal", usage)
 
         if response.stop_reason == "pause_turn":
@@ -209,6 +211,14 @@ def ask(
 
         tool_uses = [b for b in response.content if b.type == "tool_use"]
         if response.stop_reason != "tool_use" or not tool_uses:
+            if tool_uses:
+                # Cut off mid tool call. The API rejects a tool_use without a result, so answer
+                # each one to keep the history valid for the next question.
+                messages.append({"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": tu.id, "is_error": True,
+                     "content": "Not run: the response was cut off."}
+                    for tu in tool_uses
+                ]})
             text = "\n".join(b.text for b in response.content if b.type == "text").strip()
             if response.stop_reason == "max_tokens":
                 text += "\n\n_(Answer cut off: the response hit the output token limit.)_"
