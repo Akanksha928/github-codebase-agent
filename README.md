@@ -4,6 +4,8 @@
 
 Point it at any public GitHub repo and ask things like *"How does request routing work here?"*, *"I want to fix issue #42: what do I need to change?"* or *"Where would a new CLI option be validated?"* It explores the repo the way an experienced maintainer would. It scans the file tree, reads issues, searches inside files, and reads only the code that matters.
 
+**[▶ Try the live app](https://codebase-agent-ak.streamlit.app/)** (bring your own API key; Gemini has a free tier)
+
 ![Screenshot: the agent picks issue #3914 in pallets/click and explains the bug and the files to change](docs/screenshot.png)
 
 ---
