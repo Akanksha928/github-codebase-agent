@@ -10,9 +10,12 @@ import html
 from datetime import datetime
 
 import anthropic
+import httpx2
 import streamlit as st
 from dotenv import load_dotenv
+from google.genai import errors as genai_errors
 
+import gemini_agent
 import github_tools as gh
 from agent import AgentResult, ToolCall, ask, new_usage
 
@@ -31,6 +34,12 @@ EXAMPLES = [
 class MissingKeyError(Exception):
     """No API key configured locally or pasted by the visitor."""
 
+
+# provider -> (environment variable, key placeholder, where to get a key)
+PROVIDERS = {
+    "Gemini": ("GEMINI_API_KEY", "Gemini API key", "aistudio.google.com"),
+    "Claude": ("ANTHROPIC_API_KEY", "sk-ant-...", "console.anthropic.com"),
+}
 
 POPULAR_REPOS = [
     ("pallets/click", "CLI toolkit · Python"),
@@ -115,6 +124,10 @@ def describe_call(c: ToolCall) -> str:
         text = "🌳 Listed all files in the repo"
     elif c.name == "search_files":
         text = f"🔍 Looked for files named like {code(i.get('keyword', ''))}"
+    elif c.name == "search_code":
+        text = f"🔎 Searched the whole repo for {code(i.get('query', ''))}"
+        if i.get("path"):
+            text += f" in {path}"
     elif c.name == "search_in_file":
         text = f"🔦 Searched {path} for {code(i.get('query', ''))}"
     elif c.name == "get_file_content":
@@ -141,7 +154,7 @@ def render_details(turn: dict, owner: str, repo: str, branch: str) -> None:
             f"{u['api_calls']} API call(s)",
             help=(f"Input: {total_in(u):,} ({u['cache_read']:,} cache reads — cheapest; "
                   f"{u['cache_write']:,} cache writes; {u['input']:,} uncached)\n\n"
-                  f"Output: {u['output']:,} (Claude's thinking + answer — most expensive per token)"),
+                  f"Output: {u['output']:,} (the model's thinking + answer — most expensive per token)"),
         )
     files, calls = turn["files_read"], turn["tool_calls"]
     if not (files or calls):
@@ -179,16 +192,27 @@ with st.sidebar:
         if st.form_submit_button("Load repo", type="primary", use_container_width=True) and url:
             load_repo(url)
 
+    # The two providers store history differently, so switching starts a new conversation.
+    configured = [p for p, (env, _, _) in PROVIDERS.items() if os.getenv(env)]
+    names = list(PROVIDERS)
+    provider = st.selectbox("🤖 AI provider", names, index=names.index(configured[0]) if configured else 0,
+                            on_change=reset_conversation, help="Switching clears the conversation.")
+    env_name, key_hint, key_site = PROVIDERS[provider]
+
     # Bring-your-own-key: a locally configured key (.env) is used if present; otherwise the
     # visitor pastes their own. It lives only in this browser session and is never stored.
-    if not os.getenv("ANTHROPIC_API_KEY"):
-        st.text_input(
-            "🔑 Your Anthropic API key", type="password", key="user_api_key",
-            placeholder="sk-ant-...",
-            help="Used only for your session, never saved. Get one at console.anthropic.com.",
-        )
-        if not st.session_state.get("user_api_key"):
+    user_key = ""
+    if not os.getenv(env_name):
+        user_key = st.text_input(
+            f"🔑 Your {provider} API key", type="password", key=f"user_api_key_{provider}",
+            placeholder=key_hint,
+            help=f"Used only for your session, never saved. Get one at {key_site}.",
+        ).strip()
+        if not user_key:
             st.caption("Paste your own API key to ask questions. Browsing repos works without one.")
+
+    if provider == "Gemini":
+        st.caption("Gemini has a free tier. Google may use free-tier questions to improve its products.")
 
     if st.session_state.repo:
         tot = st.session_state.usage_total
@@ -287,16 +311,19 @@ if question:
         result: AgentResult | None = None
         error: str | None = None
         try:
-            api_key = os.getenv("ANTHROPIC_API_KEY") or (st.session_state.get("user_api_key") or "").strip()
+            api_key = (os.getenv(env_name) or "").strip() or user_key
             if not api_key:
                 raise MissingKeyError
-            client = anthropic.Anthropic(api_key=api_key)
-            result = ask(client, working, owner, repo, question,
+            if provider == "Gemini":
+                run, client = gemini_agent.ask, gemini_agent.make_client(api_key)
+            else:
+                run, client = ask, anthropic.Anthropic(api_key=api_key)
+            result = run(client, working, owner, repo, question,
                          on_tool_call=lambda c: status.markdown(describe_call(c), unsafe_allow_html=True))
         except gh.GitHubRateLimitError as e:
             error = f"⏳ {e}"
         except MissingKeyError:
-            error = "🔑 An Anthropic API key is needed. Paste yours in the sidebar (it's used only for your session)."
+            error = f"🔑 A {provider} API key is needed. Paste yours in the sidebar (it's used only for your session)."
         except anthropic.AuthenticationError:
             error = "🔑 That API key was rejected. Check it in the sidebar and try again."
         except anthropic.RateLimitError:
@@ -305,6 +332,17 @@ if question:
             error = f"Anthropic API error ({e.status_code}): {e.message}"
         except anthropic.APIConnectionError:
             error = "Couldn't reach the Anthropic API. Check your network connection."
+        except genai_errors.APIError as e:
+            if e.code == 429:
+                error = "Gemini rate limit or free quota reached. Wait a minute and try again; daily limits reset overnight."
+            elif e.code in (401, 403) or "api key" in str(e.message).lower():
+                error = "🔑 That Gemini API key was rejected. Check it and try again."
+            elif e.code in (503, 504):
+                error = "Gemini is overloaded right now. Try again in a minute."
+            else:
+                error = f"Gemini API error ({e.code}): {e.message}"
+        except httpx2.HTTPError:
+            error = "Couldn't reach the Gemini API. Check your network connection."
         except gh.GitHubError as e:
             error = str(e)
 

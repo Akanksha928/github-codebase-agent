@@ -40,9 +40,11 @@ Then you open the cited files, verify, and write the change yourself. The agent 
 - **Agentic exploration**: the model decides which tools to call and in what order, in a loop, until it can answer with confidence.
 - **Cited sources**: every answer lists the files it relied on, each linked to GitHub.
 - **Transparent reasoning**: a "How it found this" panel shows every step, e.g. *Searched `core.py` for `def get_error_hint` → Read lines 3404–3420*.
-- **Token-efficient on large files**: Ctrl+F-style search plus line-range reads instead of loading whole files.
+- **Repo-wide code search**: finds everywhere a function, class or error message is used, in one step.
+- **Token-efficient**: compact search results, line-range reads and capped file reads instead of loading whole files.
 - **Live token usage**: per-answer and per-conversation token counts, including the prompt-cache hit rate.
 - **Follow-up questions**: conversation history is kept, so you can drill deeper.
+- **Gemini or Claude**: switch in the sidebar. Gemini has a free tier.
 - **Bring your own key**: visitors use their own API key, which is kept only in their browser session.
 
 ## How it works
@@ -54,13 +56,14 @@ flowchart LR
     T --> T1[get_repo_tree]
     T --> T2[search_files]
     T --> T3[search_in_file]
+    T --> T6[search_code<br/>whole repo]
     T --> T4[get_file_content<br/>line ranges]
     T --> T5[get_open_issues]
-    T1 & T2 & T3 & T4 & T5 -->|GitHub REST / raw| A
+    T1 & T2 & T3 & T4 & T5 & T6 -->|GitHub REST / raw| A
     A -->|enough context| R[Answer + Sources]
 ```
 
-1. The question is sent to the LLM along with five tool definitions.
+1. The question is sent to the LLM along with six tool definitions.
 2. The model calls tools (for example, list files → search a file → read lines 3404–3420), and the results go back into the conversation.
 3. The loop repeats (capped at 25 rounds) until the model answers. If it hits the cap, it is asked for a best-effort answer that notes any gaps.
 
@@ -69,6 +72,7 @@ flowchart LR
 | Problem | Solution |
 |---|---|
 | Large files (e.g. a 4,000-line `core.py`) were truncated, so the agent couldn't see code past the cut | Added `search_in_file` and line-range reads. For a lookup in Click's `core.py`, the content sent to the model dropped from **~25,000 tokens to ~760**, and the agent can now reach the whole file. |
+| Finding every use of a function meant guessing files and searching them one at a time | `search_code` downloads the repo archive once, searches it in memory, and returns only matching lines. Size limits keep a huge repo from exhausting the server. |
 | Every tool round re-sends the full conversation | **Prompt caching** on the growing history, so repeated context is billed at a fraction of the normal input price. The cache hit rate is shown in the UI. |
 | A failed request could corrupt the chat history | The agent works on a copy of the history, which is saved only on success. History is append-only, so cached prefixes stay valid. |
 | GitHub limits unauthenticated use to 60 requests/hour | File contents come from `raw.githubusercontent.com` (no rate limit). Repo trees and files are cached. There is an optional `GITHUB_TOKEN` and clear rate-limit messages. |
@@ -76,7 +80,7 @@ flowchart LR
 
 ## Tech stack
 
-**Python** · **Anthropic Claude API** (tool use, prompt caching) · **Streamlit** · **GitHub REST API**
+**Python** · **Google Gemini API** · **Anthropic Claude API** (tool use, prompt caching) · **Streamlit** · **GitHub REST API**
 
 ## Run it locally
 
@@ -89,14 +93,23 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Paste your Anthropic API key in the sidebar, or copy `.env.example` to `.env` and put it there.
+Paste your Gemini or Anthropic API key in the sidebar, or copy `.env.example` to `.env` and put it there.
+
+## Run the tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
 
 ## Project structure
 
 ```
 app.py            Streamlit UI: chat, sources, step trace, token stats
-agent.py          Agent loop, tool schemas, system prompt, token accounting
-github_tools.py   GitHub API wrappers: tree, file search, ranged reads, issues
+agent.py          Claude agent loop, plus the shared tool schemas and system prompt
+gemini_agent.py   Gemini agent loop
+github_tools.py   GitHub API wrappers: tree, code search, ranged reads, issues
+tests/            Unit tests (no network or API key needed)
 .streamlit/       Theme (dark mode, fonts)
 ```
 

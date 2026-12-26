@@ -7,9 +7,12 @@ raw.githubusercontent.com, which does not count against the REST API limit.
 
 from __future__ import annotations
 
+import io
 import os
 import re
+import tarfile
 import time
+import zlib
 from collections import Counter
 from functools import lru_cache, wraps
 from pathlib import PurePosixPath
@@ -18,10 +21,21 @@ import requests
 
 API = "https://api.github.com"
 RAW = "https://raw.githubusercontent.com"
+CODELOAD = "https://codeload.github.com"
 TIMEOUT = 20
-MAX_FILE_CHARS = 100_000  # files bigger than this are cut, and the agent is told so
-MAX_TREE_PATHS = 2_000    # repos with more files than this get a folder summary instead of a full listing
+# Tool results are re-sent on every later step, so these caps are the main control on token use.
+MAX_FILE_CHARS = 16_000   # whole-file reads (about 4k tokens); longer files are cut, and the agent is told so
+MAX_RANGE_CHARS = 40_000  # explicit line-range reads
+MAX_TREE_PATHS = 500      # repos with more files than this get a folder summary instead of a full listing
 MAX_TREE_FOLDERS = 300
+# search_code limits: keep one huge repo from exhausting a small server's memory.
+MAX_ARCHIVE_BYTES = 30_000_000     # compressed download
+MAX_UNPACKED_BYTES = 400_000_000   # everything in the archive, including files we skip
+MAX_SEARCH_BYTES = 60_000_000      # text kept in memory per repo
+MAX_SEARCH_FILE_BYTES = 1_000_000  # single files above this are skipped
+MAX_MATCHES = 40
+MAX_MATCHES_PER_FILE = 6
+MAX_MATCH_CHARS = 160
 CACHE_SECONDS = 15 * 60   # caches are shared by every visitor, so they must expire
 
 SKIP_DIRS = {
@@ -245,7 +259,7 @@ def get_file_content(
         out, size = [], 0
         for n in range(start, end + 1):
             row = f"{n}: {lines[n - 1]}"
-            if size + len(row) > MAX_FILE_CHARS:
+            if out and size + len(row) > MAX_RANGE_CHARS:  # always return at least one line
                 end = n - 1
                 break
             out.append(row)
@@ -258,7 +272,7 @@ def get_file_content(
     # Whole-file read, cut at a line boundary if too big.
     out, size = [], 0
     for line in lines:
-        if size + len(line) > MAX_FILE_CHARS:
+        if out and size + len(line) > MAX_FILE_CHARS:
             break
         out.append(line)
         size += len(line) + 1
@@ -319,6 +333,115 @@ def search_files(owner: str, repo: str, keyword: str) -> str:
     shown = hits[:200]
     more = f"\n... and {len(hits) - 200} more" if len(hits) > 200 else ""
     return f"{len(hits)} matching paths:\n" + "\n".join(shown) + more
+
+
+@_ttl_cache(maxsize=3)
+def _repo_sources(owner: str, repo: str) -> tuple[dict[str, bytes], int] | None:
+    """All searchable files as {path: bytes}, plus how many were too big to include.
+
+    Downloads the repo archive once; this doesn't count against the REST API limit.
+    Returns None if the repo is too large (cached, so it isn't downloaded again).
+    """
+    branch = get_repo_info(owner, repo)["default_branch"]
+    url = f"{CODELOAD}/{owner}/{repo}/tar.gz/refs/heads/{branch}"
+    archive = io.BytesIO()
+    try:
+        # No auth header: only public repos are supported.
+        with requests.get(url, stream=True, timeout=TIMEOUT) as resp:
+            if resp.status_code != 200:
+                raise GitHubError(f"Could not download {owner}/{repo} to search it (HTTP {resp.status_code}).")
+            for chunk in resp.iter_content(1 << 16):
+                archive.write(chunk)
+                if archive.tell() > MAX_ARCHIVE_BYTES:
+                    return None
+    except requests.RequestException as e:
+        raise GitHubError(f"Could not download {owner}/{repo} to search it: {e}") from e
+
+    archive.seek(0)
+    files: dict[str, bytes] = {}
+    unpacked = kept = too_big = 0
+    try:
+        with tarfile.open(fileobj=archive, mode="r|gz") as tar:
+            for member in tar:  # read in memory only; nothing is written to disk
+                unpacked += member.size
+                if unpacked > MAX_UNPACKED_BYTES:
+                    return None
+                path = member.name.partition("/")[2]  # drop the "repo-branch/" prefix
+                if not member.isfile() or not path or _should_skip(path):
+                    continue
+                if member.size > MAX_SEARCH_FILE_BYTES:
+                    too_big += 1
+                    continue
+                data = tar.extractfile(member).read()
+                if b"\x00" in data[:8000]:
+                    continue
+                kept += len(data)
+                if kept > MAX_SEARCH_BYTES:
+                    return None
+                files[path] = data
+    except (tarfile.TarError, OSError, EOFError, zlib.error) as e:
+        raise GitHubError(f"Could not read the archive of {owner}/{repo}: {e}") from e
+    return files, too_big
+
+
+def _is_secondary(path: str) -> bool:
+    """Tests, docs and examples: still listed, but after the main source."""
+    first = path.lower().split("/")[0]
+    name = PurePosixPath(path).name.lower()
+    return (first in {"test", "tests", "doc", "docs", "example", "examples"}
+            or name.startswith("test_") or name.endswith((".md", ".rst", ".txt")))
+
+
+def search_code(owner: str, repo: str, query: str, path: str | None = None) -> str:
+    """Case-insensitive text search across every file. Returns compact path / line / text matches."""
+    q = query.strip().lower()
+    if not q:
+        return "Provide a non-empty query."
+    sources = _repo_sources(owner, repo)
+    if sources is None:
+        return (f"{owner}/{repo} is too large to search as a whole. "
+                "Use search_files to find likely files, then search_in_file on each.")
+    files, too_big = sources
+    scope = (path or "").strip().lower()
+
+    # Fast check on raw bytes, so only files that can match are decoded.
+    maybe = re.compile(re.escape(q.encode()), re.IGNORECASE) if q.isascii() else None
+    found: list[tuple[str, list[tuple[int, str]]]] = []
+    for name, data in files.items():
+        if scope not in name.lower() or (maybe and not maybe.search(data)):
+            continue
+        lines = data.decode("utf-8", errors="replace").splitlines()
+        hits = [(n, line) for n, line in enumerate(lines, 1) if q in line.lower()]
+        if hits:
+            found.append((name, hits))
+
+    where = f" in paths containing '{path}'" if scope else ""
+    note = f"\nNOTE: {too_big} very large file(s) were not searched." if too_big else ""
+    if not found:
+        return f"No matches for '{query}'{where}.{note}"
+
+    found.sort(key=lambda item: (_is_secondary(item[0]), item[0]))
+    total = sum(len(hits) for _, hits in found)
+    out = [f"{total} matching lines for '{query}'{where} in {len(found)} files:{note}"]
+    budget = MAX_MATCHES
+    rest: list[str] = []
+    for name, hits in found:
+        shown = hits[:min(MAX_MATCHES_PER_FILE, budget)]
+        if not shown:
+            rest.append(f"{name} ({len(hits)})")
+            continue
+        budget -= len(shown)
+        out.append(name)
+        for n, line in shown:
+            text = line.strip()
+            out.append(f"  {n}: {text[:MAX_MATCH_CHARS]}{'…' if len(text) > MAX_MATCH_CHARS else ''}")
+        if len(hits) > len(shown):
+            out.append(f"  ... {len(hits) - len(shown)} more in this file (use search_in_file)")
+    if rest:
+        out.append("Also in (match count): " + ", ".join(rest[:40]))
+        if len(rest) > 40:
+            out.append(f"... and {len(rest) - 40} more files; narrow the query or pass path.")
+    return "\n".join(out)
 
 
 def get_open_issues(owner: str, repo: str, number: int | None = None, label: str | None = None) -> str:
