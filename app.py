@@ -5,14 +5,14 @@ Run with:  streamlit run app.py
 
 from __future__ import annotations
 
-import os
 import html
 from datetime import datetime
+from pathlib import Path
 
 import anthropic
 import httpx2
 import streamlit as st
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from google.genai import errors as genai_errors
 
 import gemini_agent
@@ -20,6 +20,10 @@ import github_tools as gh
 from agent import AgentResult, ToolCall, ask, new_usage
 
 load_dotenv()
+
+# AI keys are read only from a local .env file, never from environment variables or hosting
+# secrets. .env is git-ignored, so a deployed app can't spend its owner's quota on visitors.
+LOCAL_ENV = dotenv_values(Path(__file__).with_name(".env"))
 
 st.set_page_config(page_title="Codebase Agent", page_icon="🔎", layout="wide")
 
@@ -193,7 +197,7 @@ with st.sidebar:
             load_repo(url)
 
     # The two providers store history differently, so switching starts a new conversation.
-    configured = [p for p, (env, _, _) in PROVIDERS.items() if os.getenv(env)]
+    configured = [p for p, (env, _, _) in PROVIDERS.items() if LOCAL_ENV.get(env)]
     names = list(PROVIDERS)
     provider = st.selectbox("🤖 AI provider", names, index=names.index(configured[0]) if configured else 0,
                             on_change=reset_conversation, help="Switching clears the conversation.")
@@ -202,7 +206,7 @@ with st.sidebar:
     # Bring-your-own-key: a locally configured key (.env) is used if present; otherwise the
     # visitor pastes their own. It lives only in this browser session and is never stored.
     user_key = ""
-    if not os.getenv(env_name):
+    if not LOCAL_ENV.get(env_name):
         user_key = st.text_input(
             f"🔑 Your {provider} API key", type="password", key=f"user_api_key_{provider}",
             placeholder=key_hint,
@@ -311,7 +315,7 @@ if question:
         result: AgentResult | None = None
         error: str | None = None
         try:
-            api_key = (os.getenv(env_name) or "").strip() or user_key
+            api_key = (LOCAL_ENV.get(env_name) or "").strip() or user_key
             if not api_key:
                 raise MissingKeyError
             if provider == "Gemini":

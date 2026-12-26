@@ -38,14 +38,14 @@ Then you open the cited files, verify, and write the change yourself. The agent 
 
 - **Issue-aware**: reads any open issue (or filters by label like `bug`), and connects it to the code it affects.
 - **Agentic exploration**: the model decides which tools to call and in what order, in a loop, until it can answer with confidence.
-- **Cited sources**: every answer lists the files it relied on, each linked to GitHub.
-- **Transparent reasoning**: a "How it found this" panel shows every step, e.g. *Searched `core.py` for `def get_error_hint` → Read lines 3404–3420*.
+- **Cited sources**: every answer explains which files it relied on, with GitHub links to the files the agent opened or searched.
+- **Transparent reasoning**: a "How it found this" panel shows every step, e.g. *Searched the whole repo for `get_error_hint` → Read `core.py` lines 3845–3870*.
 - **Repo-wide code search**: finds everywhere a function, class or error message is used, in one step.
 - **Token-efficient**: compact search results, line-range reads and capped file reads instead of loading whole files.
 - **Live token usage**: per-answer and per-conversation token counts, including the prompt-cache hit rate.
 - **Follow-up questions**: conversation history is kept, so you can drill deeper.
 - **Gemini or Claude**: switch in the sidebar. Gemini has a free tier.
-- **Bring your own key**: visitors use their own API key, which is kept only in their browser session.
+- **Bring your own key**: visitors use their own API key, which is held in server memory for their session. The app never saves it to disk.
 
 ## How it works
 
@@ -59,12 +59,12 @@ flowchart LR
     T --> T6[search_code<br/>whole repo]
     T --> T4[get_file_content<br/>line ranges]
     T --> T5[get_open_issues]
-    T1 & T2 & T3 & T4 & T5 & T6 -->|GitHub REST / raw| A
+    T1 & T2 & T3 & T4 & T5 & T6 -->|GitHub REST / raw / archive| A
     A -->|enough context| R[Answer + Sources]
 ```
 
-1. The question is sent to the LLM along with six tool definitions.
-2. The model calls tools (for example, list files → search a file → read lines 3404–3420), and the results go back into the conversation.
+1. The question is sent to the model (Gemini or Claude) along with six tool definitions.
+2. The model calls tools (for example, search the whole repo → read lines 3845–3870 of the best match), and the results go back into the conversation.
 3. The loop repeats (capped at 25 rounds) until the model answers. If it hits the cap, it is asked for a best-effort answer that notes any gaps.
 
 ## Engineering decisions
@@ -73,9 +73,11 @@ flowchart LR
 |---|---|
 | Large files (e.g. a 4,000-line `core.py`) were truncated, so the agent couldn't see code past the cut | Added `search_in_file` and line-range reads. For a lookup in Click's `core.py`, the content sent to the model dropped from **~25,000 tokens to ~760**, and the agent can now reach the whole file. |
 | Finding every use of a function meant guessing files and searching them one at a time | `search_code` downloads the repo archive once, searches it in memory, and returns only matching lines. Size limits keep a huge repo from exhausting the server. |
-| Every tool round re-sends the full conversation | **Prompt caching** on the growing history, so repeated context is billed at a fraction of the normal input price. The cache hit rate is shown in the UI. |
+| Every tool round re-sends the full conversation, so one large result is paid for repeatedly | Tool results are **capped before they enter the history**: whole-file reads stop at 16,000 characters, and repos with over 500 files get a folder summary. With Claude, **prompt caching** also bills repeated context at a fraction of the normal input price. |
+| Visitors may not have paid API credits | Added **Gemini**, which has a free tier. Both providers share the same tools, prompt and limits. |
+| A `GITHUB_TOKEN` on the server could expose its owner's private repos | Private repos are rejected with the same message as repos that don't exist. |
 | A failed request could corrupt the chat history | The agent works on a copy of the history, which is saved only on success. History is append-only, so cached prefixes stay valid. |
-| GitHub limits unauthenticated use to 60 requests/hour | File contents come from `raw.githubusercontent.com` (no rate limit). Repo trees and files are cached. There is an optional `GITHUB_TOKEN` and clear rate-limit messages. |
+| GitHub limits unauthenticated use to 60 requests/hour | File contents come from `raw.githubusercontent.com` (no rate limit). Repo trees and files are cached for up to 15 minutes. There is an optional `GITHUB_TOKEN` and clear rate-limit messages. |
 | Noise in the file tree | `node_modules`, build output, lockfiles, binaries and vendored code are filtered out before the model sees them. |
 
 ## Tech stack
@@ -85,7 +87,7 @@ flowchart LR
 ## Run it locally
 
 ```bash
-git clone https://github.com/<your-username>/github-codebase-agent.git
+git clone https://github.com/Akanksha928/github-codebase-agent.git
 cd github-codebase-agent
 python -m venv .venv
 # Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
@@ -93,7 +95,13 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-Paste your Gemini or Anthropic API key in the sidebar, or copy `.env.example` to `.env` and put it there.
+Choose Gemini or Claude in the sidebar and paste your API key (Gemini keys: [aistudio.google.com](https://aistudio.google.com)), or copy `.env.example` to `.env` and put it there.
+
+## Deploy it
+
+On [Streamlit Community Cloud](https://share.streamlit.io), create an app from this repo with `app.py` as the main file. No secrets are required, because visitors enter their own AI key. The app reads AI keys only from a local `.env` file and ignores any set as hosting secrets, so visitors can't use the owner's quota.
+
+`GITHUB_TOKEN` is an optional secret that raises the GitHub limit from 60 to 5,000 requests/hour. Give it public read-only access.
 
 ## Run the tests
 
@@ -118,7 +126,7 @@ tests/            Unit tests (no network or API key needed)
 **Understanding the codebase**
 - "Give me a quick tour of this codebase"
 - "Where does authentication live, and how does a request reach it?"
-- "What does `Option.get_error_hint` do?" (on `pallets/click`)
+- "What does `Option.get_error_hint` do, and who calls it?" (on `pallets/click`)
 
 **Working on an issue**
 - "I want to fix issue #42: what files do I need to change?"
